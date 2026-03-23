@@ -1,0 +1,841 @@
+\documentclass[11pt, a4paper]{article}
+
+% ── Packages ──────────────────────────────────────────────────────────────
+\usepackage[utf8]{inputenc}
+\usepackage[T1]{fontenc}
+\usepackage{amsmath, amssymb}
+\usepackage{graphicx}
+\usepackage{booktabs}
+\usepackage{hyperref}
+\usepackage[margin=1in]{geometry}
+\usepackage{caption}
+\usepackage{subcaption}
+\usepackage{float}
+\usepackage{enumitem}
+
+\hypersetup{
+    colorlinks=true,
+    linkcolor=blue,
+    citecolor=blue,
+    urlcolor=blue
+}
+
+\graphicspath{{figures/}}
+
+% ── Title ─────────────────────────────────────────────────────────────────
+\title{\textbf{HW11.2 --- CLIP-Based Semantic Image Search Engine}}
+\author{Joao Quintanilha}
+\date{Spring 2026}
+
+\begin{document}
+\maketitle
+
+% ══════════════════════════════════════════════════════════════════════════
+\section{Introduction}
+% ══════════════════════════════════════════════════════════════════════════
+
+This report describes the design, implementation, and evaluation of a
+\textbf{semantic image search engine} built on OpenAI's \textbf{CLIP
+(Contrastive Language--Image Pre-training)} model.  The system allows a user
+to enter a free-form natural language query (e.g., \emph{``a bright yellow
+flower in sunlight''}) and retrieve the most semantically relevant images from
+a database---without relying on filenames, tags, or metadata.
+
+\textbf{Dataset.}  We use the \textbf{CIFAR-100 test set} (10{,}000 images,
+100 classes, 100 images per class, $32\!\times\!32$ pixels).  Despite its low
+resolution, CIFAR-100 provides a challenging fine-grained retrieval benchmark
+because many classes share visual features (e.g., beetle vs.\ cockroach,
+bicycle vs.\ motorcycle).
+
+\textbf{Model.}  CLIP ViT-B/32 is used as-is---no fine-tuning---making this a
+fully \textbf{zero-shot} system.  Both images and text are encoded into
+512-dimensional $L_2$-normalized embeddings, and retrieval is performed via
+cosine similarity (equivalently, dot product).
+
+\textbf{AI Agents.}  Two AI coding agents were used concurrently throughout
+the project: \textbf{Google Gemini~2.5 Flash} (free tier, inside Google
+Colab) and \textbf{Claude Opus~4.6} (via GitHub Copilot in VS~Code).  Their
+complementary roles---code generation, output analysis, and mutual
+validation---are discussed in detail in Section~\ref{sec:ai_experience}.
+
+% ══════════════════════════════════════════════════════════════════════════
+\section{Exploratory Data Analysis (EDA)}
+% ══════════════════════════════════════════════════════════════════════════
+
+Before building the search engine, we performed a thorough EDA to understand
+the dataset and CLIP's behaviour on it.
+
+% ── 2.1 ──────────────────────────────────────────────────────────────────
+\subsection{Dataset Overview}
+
+CIFAR-100 contains exactly 100 images per class across 100 fine-grained
+categories, grouped into 20 superclasses.  The class distribution is perfectly
+balanced, so retrieval evaluation is not biased by class frequency.
+
+\begin{figure}[H]
+    \centering
+    \includegraphics[width=\textwidth]{1_1_class_distribution.png}
+    \caption{Class distribution in the CIFAR-100 test set.}
+    \label{fig:class_dist}
+\end{figure}
+
+% ── 2.2 ──────────────────────────────────────────────────────────────────
+\subsection{Sample Images}
+
+Representative samples from selected classes show the diversity and low
+resolution ($32\!\times\!32$) that the search engine must handle.
+
+\begin{figure}[H]
+    \centering
+    \includegraphics[width=0.595\textwidth]{1_2_sample_images.png}
+    \caption{Sample images from selected CIFAR-100 classes.}
+    \label{fig:samples}
+\end{figure}
+
+% ── 2.3 ──────────────────────────────────────────────────────────────────
+\subsection{CLIP Embedding Space (t-SNE)}
+
+A t-SNE projection of CLIP image embeddings for 18 selected classes reveals
+clear semantic clustering: flowers group together, vehicles cluster separately,
+animals form their own neighborhoods.  This confirms CLIP captures high-level
+semantic structure even from $32\!\times\!32$ images.
+
+\begin{figure}[H]
+    \centering
+    \includegraphics[width=0.85\textwidth]{1_3_tsne_embeddings.png}
+    \caption{t-SNE projection of CLIP image embeddings (18 classes).}
+    \label{fig:tsne_eda}
+\end{figure}
+
+% ── 2.4 ──────────────────────────────────────────────────────────────────
+\subsection{Zero-Shot Classification Accuracy}
+
+Using CLIP's zero-shot capability (matching each image against 100 text
+prompts of the form \emph{``a photo of a \{class\}''}), we observe accuracy
+that varies significantly across classes.  Some classes (e.g., sunflower,
+castle) are nearly perfectly classified, while others (e.g., crocodile,
+bicycle) are frequently confused with visually similar categories.  This
+directly predicts which queries the search engine will find easy or hard.
+
+\begin{figure}[H]
+    \centering
+    \includegraphics[width=\textwidth]{1_4_zeroshot_accuracy.png}
+    \caption{Zero-shot classification accuracy per class.}
+    \label{fig:zeroshot}
+\end{figure}
+
+\begin{figure}[H]
+    \centering
+    \includegraphics[width=0.91\textwidth]{1_4b_zeroshot_summary.png}
+    \caption{Zero-shot accuracy summary statistics.}
+    \label{fig:zeroshot_summary}
+\end{figure}
+
+% ── 2.5 ──────────────────────────────────────────────────────────────────
+\subsection{Cross-Modal Similarity Heatmap}
+
+A similarity heatmap between 10 sample images and their corresponding text
+prompts shows strong \textbf{diagonal dominance}---each image scores highest
+against its matching text.  Off-diagonal similarity is low (0.18--0.21),
+providing a clear margin for retrieval.  Some cross-class leakage exists
+(e.g., dinosaur scores 0.22 with ``a bear''), reflecting visual similarity at
+low resolution.
+
+\begin{figure}[H]
+    \centering
+    \includegraphics[width=0.975\textwidth]{1_5_similarity_heatmap.png}
+    \caption{Cross-modal cosine similarity heatmap.}
+    \label{fig:heatmap}
+\end{figure}
+
+% ── 2.6 ──────────────────────────────────────────────────────────────────
+\subsection{Prompt Sensitivity}
+
+Testing multiple paraphrases of a query (e.g., \emph{``a bear''},
+\emph{``a photo of a brown bear''}, \emph{``a large furry mammal''}) shows
+that CLIP is surprisingly robust to prompt wording.  Adding visual attributes
+(``brown'') boosts similarity, while all semantically relevant prompts score
+well above negative controls (``a photo of a dog'').  Users do not need exact
+templates---descriptive language works.
+
+\begin{figure}[H]
+    \centering
+    \includegraphics[width=\textwidth]{1_6_prompt_sensitivity.png}
+    \caption{Prompt sensitivity analysis for a bear image.}
+    \label{fig:prompt_sens}
+\end{figure}
+
+% ══════════════════════════════════════════════════════════════════════════
+\section{Search Engine Architecture}
+% ══════════════════════════════════════════════════════════════════════════
+
+% ── 3.1 ──────────────────────────────────────────────────────────────────
+\subsection{System Design}
+
+The search engine operates in two phases:
+\begin{enumerate}[nosep]
+    \item \textbf{Offline indexing:} Pre-compute CLIP image embeddings for all
+          10{,}000 test images (done once).
+    \item \textbf{Online querying:} Encode the user's text query with CLIP's
+          text encoder, compute cosine similarity against all image embeddings
+          via a single matrix-vector multiply, and return the top-$K$ most
+          similar images.
+\end{enumerate}
+
+Since CLIP produces $L_2$-normalized embeddings, cosine similarity reduces to
+a dot product:
+\[
+    \text{sim}(q, i_k) = q \cdot i_k
+\]
+The entire retrieval is a single matrix multiplication---no iterative search is
+needed.
+
+\begin{figure}[H]
+    \centering
+    \begin{subfigure}[t]{0.85\textwidth}
+        \centering
+        \includegraphics[width=\textwidth]{2_0_architecture_overview.png}
+        \caption{Architecture overview.}
+    \end{subfigure}
+
+    \vspace{0.5em}
+
+    \begin{subfigure}[t]{0.85\textwidth}
+        \centering
+        \includegraphics[width=\textwidth]{2_0_search_pipeline.png}
+        \caption{Search pipeline.}
+    \end{subfigure}
+    \caption{System architecture diagrams.}
+    \label{fig:architecture}
+\end{figure}
+
+% ── 3.2 ──────────────────────────────────────────────────────────────────
+\subsection{Qualitative Test Queries}
+
+We tested four queries spanning different difficulty levels:
+
+\begin{table}[H]
+    \centering
+    \begin{tabular}{lll}
+        \toprule
+        \textbf{Query} & \textbf{Type} & \textbf{Precision} \\
+        \midrule
+        ``a photo of a sunflower''           & Simple / specific     & 100\% (5/5) \\
+        ``a red bicycle on the road''        & Descriptive / attribute & 80\% (4/5) \\
+        ``a person with a green background'' & Compositional         & 0\% (0/5)   \\
+        ``an animal in nature''              & Abstract / superclass & 100\% (5/5) \\
+        \bottomrule
+    \end{tabular}
+    \caption{Qualitative test queries and top-5 precision.}
+    \label{tab:test_queries}
+\end{table}
+
+\begin{figure}[H]
+    \centering
+    \begin{subfigure}[t]{0.85\textwidth}
+        \centering
+        \includegraphics[width=\textwidth]{2_3_test1_sunflower.png}
+        \caption{``a photo of a sunflower''}
+    \end{subfigure}
+
+    \vspace{0.5em}
+
+    \begin{subfigure}[t]{0.85\textwidth}
+        \centering
+        \includegraphics[width=\textwidth]{2_3_test2_bicycle.png}
+        \caption{``a red bicycle on the road''}
+    \end{subfigure}
+
+    \vspace{0.5em}
+
+    \begin{subfigure}[t]{0.85\textwidth}
+        \centering
+        \includegraphics[width=\textwidth]{2_3_test3_person_green.png}
+        \caption{``a person with a green background''}
+    \end{subfigure}
+
+    \vspace{0.5em}
+
+    \begin{subfigure}[t]{0.85\textwidth}
+        \centering
+        \includegraphics[width=\textwidth]{2_3_test4_animal_nature.png}
+        \caption{``an animal in nature''}
+    \end{subfigure}
+    \caption{Retrieval results for the four test queries.}
+    \label{fig:test_queries}
+\end{figure}
+
+The engine excels at single-concept and superclass queries (100\% precision).
+It struggles with compositional queries that combine a subject and a background
+attribute---CLIP latches onto the dominant visual cue (``green'') rather than
+the subject (``person'').
+
+\begin{figure}[H]
+    \centering
+    \includegraphics[width=0.975\textwidth]{2_4_search_quality_summary.png}
+    \caption{Search quality summary across the four test queries.}
+    \label{fig:search_quality}
+\end{figure}
+
+% ══════════════════════════════════════════════════════════════════════════
+\section{Quantitative Evaluation}
+% ══════════════════════════════════════════════════════════════════════════
+
+We evaluated the search engine using four standard information retrieval
+metrics across 30 queries (one per randomly sampled class).
+
+% ── 4.1 ──────────────────────────────────────────────────────────────────
+\subsection{Mean Average Precision (mAP)}
+
+Average Precision measures how well relevant results are ranked.  For a ranked
+list of $K$ results:
+\[
+    AP@K = \frac{1}{\min(R,\,K)} \sum_{k=1}^{K} P(k) \cdot \text{rel}(k)
+\]
+where $P(k)$ is precision at rank $k$, $\text{rel}(k)$ is 1 if the $k$-th
+result is relevant, and $R$ is the total number of relevant items.
+
+The search engine achieves \textbf{mAP@10 = 71.9\%}, meaning that on average,
+about 72\% of the top-10 results are relevant and well-ranked for a zero-shot
+system on $32\!\times\!32$ images.
+
+\textbf{Per-query analysis:}
+\begin{itemize}[nosep]
+    \item \textbf{Perfect retrieval (AP = 1.0):} 10/30 queries---classes with
+          distinctive visual features (castle, dinosaur, cloud, etc.).
+    \item \textbf{Strong performance (AP $>$ 0.8):} 9 additional queries---
+          everyday objects with clear signatures (apple, bed, bridge).
+    \item \textbf{Weak performance (AP $<$ 0.4):} 5 queries---classes with
+          visual confusion (crocodile $\leftrightarrow$ lizard,
+          bicycle $\leftrightarrow$ motorcycle,
+          beetle $\leftrightarrow$ other insects).
+\end{itemize}
+
+The worst mAP queries align with the hardest classes from the zero-shot EDA,
+confirming that classification difficulty directly predicts search quality.
+
+\begin{figure}[H]
+    \centering
+    \includegraphics[width=\textwidth]{3_3_per_query_ap.png}
+    \caption{Per-query Average Precision with distribution histogram.}
+    \label{fig:per_query_ap}
+\end{figure}
+
+\textbf{Effect of $K$ on mAP:} mAP decreases monotonically from 0.867
+($K\!=\!1$) to 0.583 ($K\!=\!50$).  The steep drop from $K\!=\!1$ to
+$K\!=\!3$ (0.867 $\to$ 0.776) indicates that $\sim$13\% of queries already
+have errors in positions 2--3.
+
+\begin{figure}[H]
+    \centering
+    \includegraphics[width=0.75\textwidth]{3_4_mAP_vs_K.png}
+    \caption{mAP as a function of $K$.}
+    \label{fig:map_vs_k}
+\end{figure}
+
+% ── 4.2 ──────────────────────────────────────────────────────────────────
+\subsection{Mean Reciprocal Rank (MRR)}
+
+MRR measures how quickly the first relevant result appears.  For each query,
+the Reciprocal Rank is $1/r$ where $r$ is the rank of the first relevant
+document.
+
+\textbf{MRR = 90.5\%.}  For 26/30 queries (87\%), the very first result is
+relevant ($RR = 1.0$).  The four exceptions are:
+\begin{itemize}[nosep]
+    \item \emph{beetle} ($RR = 0.25$, first hit at rank 4)
+    \item \emph{bicycle} ($RR = 0.20$, rank 5)
+    \item \emph{bus} ($RR = 0.50$, rank 2)
+    \item \emph{crocodile} ($RR = 0.20$, rank 5)
+\end{itemize}
+These are precisely the classes where CLIP confuses visually similar
+categories.  For practical search, users almost always see a correct result
+immediately.
+
+\begin{figure}[H]
+    \centering
+    \includegraphics[width=\textwidth]{3_5_mrr.png}
+    \caption{Per-query Reciprocal Rank with distribution histogram.}
+    \label{fig:mrr}
+\end{figure}
+
+% ── 4.3 ──────────────────────────────────────────────────────────────────
+\subsection{Normalized Discounted Cumulative Gain (NDCG)}
+
+NDCG rewards placing relevant documents higher by discounting gain
+logarithmically:
+\[
+    DCG@K = \sum_{k=1}^{K} \frac{\text{rel}(k)}{\log_2(k+1)}, \qquad
+    NDCG@K = \frac{DCG@K}{IDCG@K}
+\]
+where $IDCG@K$ is the DCG of the ideal ranking (all relevant items first).
+
+\textbf{Mean NDCG = 91.3\%}---the highest score across all metrics.  This
+reveals that even when the engine retrieves some irrelevant results, the
+relevant ones tend to appear at the top.  NDCG's logarithmic discount makes
+errors at ranks 7--10 nearly negligible, confirming strong top-heavy ranking.
+The worst scores are \emph{crocodile} (0.387) and \emph{bicycle} (0.414).
+
+\begin{figure}[H]
+    \centering
+    \includegraphics[width=\textwidth]{3_6_ndcg.png}
+    \caption{Per-query NDCG with distribution histogram.}
+    \label{fig:ndcg}
+\end{figure}
+
+% ── 4.4 ──────────────────────────────────────────────────────────────────
+\subsection{Precision-Recall Curve}
+
+The average 11-point interpolated Precision-Recall curve shows precision
+remains above 80\% up to $\sim$20\% recall, then gradually declines.
+Individual query curves reveal the variance that averaging hides: the best
+queries maintain near-perfect precision across all recall levels, while the
+worst (crocodile, bicycle) drop sharply after the first few results.
+
+\begin{figure}[H]
+    \centering
+    \includegraphics[width=\textwidth]{3_7_precision_recall_curve.png}
+    \caption{Average and per-query 11-point interpolated Precision-Recall curves.}
+    \label{fig:pr_curve}
+\end{figure}
+
+% ── 4.5 ──────────────────────────────────────────────────────────────────
+\subsection{Multi-Metric Comparison Across $K$}
+
+Comparing all four metrics as $K$ varies from 1 to 50 reveals three distinct
+behavioral regimes:
+
+\begin{table}[H]
+    \centering
+    \begin{tabular}{ccccc}
+        \toprule
+        $K$ & mAP   & MRR   & NDCG  & P@$K$ \\
+        \midrule
+        1   & 0.867 & 0.867 & 0.867 & 0.867 \\
+        5   & 0.752 & 0.905 & 0.906 & 0.807 \\
+        10  & 0.719 & 0.905 & 0.913 & 0.787 \\
+        50  & 0.583 & 0.903 & 0.906 & 0.692 \\
+        \bottomrule
+    \end{tabular}
+    \caption{All metrics at different values of $K$.}
+    \label{tab:metrics_vs_k}
+\end{table}
+
+\begin{itemize}[nosep]
+    \item \textbf{At $K\!=\!1$, all metrics are identical (86.7\%)}---with a
+          single result, every metric reduces to ``is it correct?''
+    \item \textbf{MRR and NDCG plateau from $K \approx 5$ onward
+          ($\sim$0.90--0.91).}  MRR depends only on the first relevant
+          result's rank.  NDCG's logarithmic discount makes contributions from
+          later ranks negligible.
+    \item \textbf{mAP declines continuously (0.867 $\to$ 0.583)} because it
+          penalizes every irrelevant result at every rank---the strictest
+          metric.
+    \item \textbf{P@$K$ declines moderately (0.867 $\to$ 0.692)}, reflecting
+          the practical question ``what fraction of results on screen is
+          correct?''
+\end{itemize}
+
+The divergence between plateauing metrics (MRR, NDCG) and declining metrics
+(mAP, P@$K$) highlights that if users only inspect the top 3--5 results, the
+engine performs at $>$90\% quality.  Deeper browsing leads to precision
+erosion---typical for cross-modal retrieval on fine-grained datasets.
+
+\begin{figure}[H]
+    \centering
+    \includegraphics[width=0.85\textwidth]{3_8_all_metrics_vs_K.png}
+    \caption{All metrics vs.\ $K$.}
+    \label{fig:metrics_vs_k}
+\end{figure}
+
+% ── 4.6 ──────────────────────────────────────────────────────────────────
+\subsection{Why mAP $<$ P@$K$ $<$ MRR $\approx$ NDCG}
+
+The consistent ordering across all values of $K$ is informative:
+\begin{itemize}[nosep]
+    \item \textbf{mAP is the strictest}---it penalizes every position where a
+          relevant document is missing.
+    \item \textbf{P@$K$ is moderately strict}---it measures the fraction of
+          correct results but ignores their ordering within the top-$K$.
+    \item \textbf{NDCG is forgiving}---logarithmic discounting means errors at
+          ranks 7--10 barely affect the score.
+    \item \textbf{MRR is the most generous}---it only cares about the first
+          hit, ignoring everything after.
+\end{itemize}
+This gap tells us the engine's main weakness is not \emph{finding} relevant
+results (it nearly always has them near the top) but \emph{keeping the full
+ranked list clean}.  Irrelevant results occasionally infiltrate the middle and
+bottom ranks.
+
+% ══════════════════════════════════════════════════════════════════════════
+\section{Complex Free-Form Queries}
+% ══════════════════════════════════════════════════════════════════════════
+
+To test real-world usability, we designed 5 complex queries with richer
+descriptive language:
+
+\begin{table}[H]
+    \centering
+    \begin{tabular}{clc}
+        \toprule
+        \textbf{\#} & \textbf{Query} & \textbf{Precision@10} \\
+        \midrule
+        1 & ``a bright yellow flower in sunlight''     & 90\% \\
+        2 & ``a large vehicle driving on the street''   & 90\% \\
+        3 & ``a small furry animal sitting on grass''    & 90\% \\
+        4 & ``an old stone building with towers''        & 100\% \\
+        5 & ``an insect with colorful wings''            & 80\% \\
+        \midrule
+          & \textbf{Mean}                                & \textbf{90\%} \\
+        \bottomrule
+    \end{tabular}
+    \caption{Complex free-form query results.}
+    \label{tab:complex_queries}
+\end{table}
+
+\begin{figure}[H]
+    \centering
+    \begin{subfigure}[t]{0.85\textwidth}
+        \centering
+        \includegraphics[width=\textwidth]{4_2_query1.png}
+        \caption{Q1: ``yellow flower in sunlight''}
+    \end{subfigure}
+
+    \vspace{0.5em}
+
+    \begin{subfigure}[t]{0.85\textwidth}
+        \centering
+        \includegraphics[width=\textwidth]{4_2_query2.png}
+        \caption{Q2: ``large vehicle on the street''}
+    \end{subfigure}
+
+    \vspace{0.5em}
+
+    \begin{subfigure}[t]{0.85\textwidth}
+        \centering
+        \includegraphics[width=\textwidth]{4_2_query3.png}
+        \caption{Q3: ``furry animal on grass''}
+    \end{subfigure}
+
+    \vspace{0.5em}
+
+    \begin{subfigure}[t]{0.85\textwidth}
+        \centering
+        \includegraphics[width=\textwidth]{4_2_query4.png}
+        \caption{Q4: ``stone building with towers''}
+    \end{subfigure}
+
+    \vspace{0.5em}
+
+    \begin{subfigure}[t]{0.85\textwidth}
+        \centering
+        \includegraphics[width=\textwidth]{4_2_query5.png}
+        \caption{Q5: ``insect with colorful wings''}
+    \end{subfigure}
+
+    \vspace{0.5em}
+
+    \begin{subfigure}[t]{0.85\textwidth}
+        \centering
+        \includegraphics[width=\textwidth]{4_3_complex_query_summary.png}
+        \caption{Precision summary across queries.}
+    \end{subfigure}
+    \caption{Complex free-form query retrieval results.}
+    \label{fig:complex_queries}
+\end{figure}
+
+\textbf{Key findings:}
+\begin{itemize}[nosep]
+    \item \textbf{Complex queries can outperform simple ones} (90\% vs.\
+          71.9\% mAP) when the relevant class set is broader, giving CLIP more
+          valid matches.
+    \item \textbf{Attribute alignment matters more than query complexity.}
+          Queries where all attributes converge on the same classes
+          (flower + yellow $\to$ sunflower; building + stone + towers $\to$
+          castle) perform best.  Queries where attributes pull in different
+          directions (insect + colorful $\to$ butterfly vs.\ snake) are weaker.
+    \item \textbf{CLIP's compositional ability is stronger than initial tests
+          suggested.}  The Step~2 failure case (``person with green
+          background'' at 0\%) was a worst case.  Most multi-attribute queries
+          achieve 80--100\% when attributes are visually consistent.
+\end{itemize}
+
+% ══════════════════════════════════════════════════════════════════════════
+\section{Embedding Space Visualization (t-SNE)}
+% ══════════════════════════════════════════════════════════════════════════
+
+To understand \emph{why} the search engine works geometrically, we projected
+CLIP image embeddings into 2D using t-SNE and positioned each text query at
+the centroid of its top-5 retrieved images.
+
+\begin{figure}[H]
+    \centering
+    \includegraphics[width=0.9\textwidth]{4_4_tsne_search_visualization.png}
+    \caption{t-SNE visualization of CLIP image embeddings with query centroids
+             and retrieval lines.}
+    \label{fig:tsne_viz}
+\end{figure}
+
+\textbf{Why centroid placement?}  CLIP encodes images and text into a shared
+512-dimensional space, but the two modalities still occupy distinct
+sub-regions---the \textbf{modality gap} \cite{liang2022modality}.  Direct
+t-SNE of text~+ image embeddings collapses text points into a single
+uninformative cluster.  Placing queries at their retrieval centroids instead
+shows \emph{where in image space CLIP looks} for each query.
+
+\textbf{Observations:}
+\begin{itemize}[nosep]
+    \item \textbf{Clear semantic clustering:} Flowers form a tight group;
+          vehicles cluster together; animals, buildings, and insects each
+          occupy distinct neighborhoods.
+    \item \textbf{Query--cluster alignment:} Every query star lands squarely
+          inside its target cluster, with retrieval lines staying
+          within-cluster---geometric evidence for the high precision scores.
+    \item \textbf{Cluster spread} reflects intra-class diversity (school bus
+          vs.\ city bus), inter-class overlap (squirrel vs.\ rabbit), and
+          $32\!\times\!32$ resolution noise.
+\end{itemize}
+
+% ══════════════════════════════════════════════════════════════════════════
+\section{Conclusions and Practical Recommendations}
+% ══════════════════════════════════════════════════════════════════════════
+
+\subsection{System Performance Summary}
+
+\begin{table}[H]
+    \centering
+    \begin{tabular}{lc}
+        \toprule
+        \textbf{Metric} & \textbf{Score ($K\!=\!10$)} \\
+        \midrule
+        mAP             & 71.9\% \\
+        MRR             & 90.5\% \\
+        NDCG            & 91.3\% \\
+        Mean P@10       & 78.7\% \\
+        Complex query P@10 & 90.0\% \\
+        \bottomrule
+    \end{tabular}
+    \caption{Summary of all evaluation metrics.}
+    \label{tab:summary}
+\end{table}
+
+\subsection{Key Takeaways}
+
+\begin{enumerate}[nosep]
+    \item \textbf{CLIP enables effective zero-shot image retrieval} with no
+          task-specific training.  An mAP of 71.9\% on $32\!\times\!32$ images
+          across 100 fine-grained classes is strong for a system with zero
+          domain adaptation.
+
+    \item \textbf{The engine excels at navigational search.}  MRR of 90.5\%
+          means users find a correct result in position~1 for 87\% of
+          queries---ideal for ``find me one example'' use cases.
+
+    \item \textbf{Ranking quality is top-heavy.}
+          NDCG (91.3\%) $\gg$ mAP (71.9\%) tells us that relevant results
+          concentrate at the top of the list, but noise infiltrates deeper
+          ranks.
+
+    \item \textbf{$K = 5$--$10$ is the practical sweet spot}---large enough to
+          give users choice, small enough to maintain $>$70\% precision.
+
+    \item \textbf{Complex, descriptive queries work well} (90\%
+          Precision@10) as long as query attributes are visually consistent
+          with the target classes.  Compositional queries with conflicting cues
+          (subject vs.\ background) remain a weakness.
+
+    \item \textbf{Failure cases are predictable.}  Classes that are hard for
+          zero-shot classification (crocodile, bicycle, beetle) are
+          consistently hard for retrieval.
+\end{enumerate}
+
+\subsection{Limitations}
+
+\begin{itemize}[nosep]
+    \item \textbf{$32\!\times\!32$ resolution} limits CLIP's ability to
+          distinguish fine-grained details.  Higher-resolution images would
+          likely improve all metrics.
+    \item \textbf{Binary relevance only.}  Our evaluation treats all matches
+          as equally relevant.  Graded relevance (e.g., ``perfect match'' vs.\
+          ``related class'') would give richer NDCG analysis.
+    \item \textbf{No re-ranking or query expansion.}  A production system
+          could improve results with pseudo-relevance feedback or query
+          augmentation.
+\end{itemize}
+
+\subsection{Tools and Technologies}
+
+\begin{itemize}[nosep]
+    \item \textbf{Model:} OpenAI CLIP ViT-B/32 (via the \texttt{clip} package)
+    \item \textbf{Framework:} PyTorch
+    \item \textbf{Dataset:} CIFAR-100 test set (torchvision)
+    \item \textbf{Evaluation:} scikit-learn, custom AP/MRR/NDCG implementations
+    \item \textbf{Visualization:} matplotlib, seaborn, scikit-learn (t-SNE)
+    \item \textbf{AI Agents:} Google Gemini~2.5 Flash (Colab); Claude
+          Opus~4.6 (GitHub Copilot / VS~Code)
+\end{itemize}
+
+% ══════════════════════════════════════════════════════════════════════════
+\section{Experience Working with AI Coding Agents}
+\label{sec:ai_experience}
+% ══════════════════════════════════════════════════════════════════════════
+
+\subsection{Workflow Overview}
+
+The assignment prescribed Google Gemini as the AI coding agent inside Google
+Colab.  In practice, we adopted a \textbf{dual-agent workflow}, using
+\textbf{Gemini~2.5 Flash} (the free-tier model available in Colab) alongside
+\textbf{Claude Opus~4.6} (accessed through GitHub Copilot in VS~Code).  The
+two agents were used \emph{concurrently}---not as a replacement for one
+another---each filling a distinct role in the development cycle.
+
+\subsection{Role Division}
+
+\textbf{Claude Opus~4.6 (GitHub Copilot)} served as the primary
+\emph{builder}.  Because it operates inside VS~Code with direct file-system
+access, it handled:
+\begin{itemize}[nosep]
+    \item Code generation---embedding computation, the \texttt{search()}
+          function, all evaluation metrics (AP, MRR, NDCG, Precision-Recall),
+          and t-SNE visualization.
+    \item Notebook structuring---creating markdown headers, interpretation
+          cells, and figure-saving code.
+    \item Report writing---producing the Markdown draft and the \LaTeX{}
+          paper.
+\end{itemize}
+
+\textbf{Gemini~2.5 Flash} served as the \emph{analyst and proofreader}.
+Because the notebook ultimately runs in Colab, Gemini had direct access to
+cell outputs and could:
+\begin{itemize}[nosep]
+    \item Analyze execution outputs---interpreting printed metrics, spotting
+          anomalies in figures, and suggesting alternative framings for
+          interpretation cells.
+    \item Cross-validate Claude's code---checking metric formulas against
+          lecture definitions, verifying edge-case behavior (e.g., what
+          happens when no relevant result appears in the top-$K$).
+    \item Generate complementary insights---offering a ``second opinion'' on
+          why certain classes (crocodile, bicycle) consistently
+          underperformed.
+\end{itemize}
+
+This division emerged naturally: Claude excelled at \emph{producing}
+structured, multi-step artifacts, while Gemini excelled at \emph{reviewing}
+them in the context of live Colab outputs.
+
+\subsection{What Went Well}
+
+\begin{enumerate}[nosep]
+    \item \textbf{Iterative pipeline.}  The project followed a natural
+          EDA $\to$ build $\to$ evaluate $\to$ visualize $\to$ report
+          pipeline.  Claude could execute multi-step requests in a single
+          turn---for example, after we identified three missing IR metrics
+          (MRR, NDCG, Precision-Recall) by cross-referencing the lecture
+          PDF, Claude added all three sections, including code, plots, and
+          interpretation cells, in one iteration.
+    \item \textbf{Cross-validation via dual agents.}  Having two independent
+          agents review the same output increased confidence in correctness.
+          For instance, Gemini confirmed that the mAP formula matched the
+          lecture definition ($\min(R,K)$ normalization rather than $K$),
+          catching a subtlety that could have gone unnoticed.
+    \item \textbf{Natural-language steering.}  Both agents responded well to
+          high-level instructions (``add a t-SNE visualization showing where
+          queries land relative to image clusters'') without requiring
+          pseudocode or API-level specifics.
+\end{enumerate}
+
+\subsection{Challenges and How They Were Resolved}
+
+\begin{enumerate}[nosep]
+    \item \textbf{t-SNE modality gap.}  The first attempt at a joint
+          text-image t-SNE projection collapsed all five text queries into a
+          single point far from the image mass---a manifestation of the
+          modality gap~\cite{liang2022modality}.  The resulting plot was
+          uninformative.
+
+          \emph{Resolution:} We switched to running t-SNE on image embeddings
+          only and placing each query at the \textbf{centroid of its top-5
+          retrieved images} in the 2D projection.  This directly shows where
+          in image space each query ``looks,'' producing the informative
+          Figure~\ref{fig:tsne_viz}.
+
+    \item \textbf{Mermaid diagrams incompatible with Colab.}  Claude
+          initially generated architecture diagrams using Mermaid syntax,
+          which renders in VS~Code but not in Google Colab notebooks.
+
+          \emph{Resolution:} The diagrams were rewritten as pure
+          \texttt{matplotlib} figures using \texttt{FancyBboxPatch} and arrow
+          annotations, ensuring they render in any Python environment.
+
+    \item \textbf{Gemini free-tier depth limitations.}  Gemini~2.5 Flash
+          occasionally produced shorter, less nuanced analysis compared to
+          Claude Opus~4.6---for example, its interpretation of the
+          multi-metric-vs-$K$ divergence omitted the logarithmic-discount
+          explanation for NDCG's plateau.
+
+          \emph{Resolution:} We used Gemini primarily for proofreading and
+          factual validation rather than as the primary author of
+          interpretation cells.  When Gemini flagged a concern, Claude would
+          incorporate the feedback into a more detailed write-up.
+
+    \item \textbf{Incomplete evaluation suite.}  The initial implementation
+          included only mAP.  After comparing the notebook against the
+          lecture handout on evaluation metrics, we identified that MRR,
+          NDCG, and Precision-Recall curves were missing.
+
+          \emph{Resolution:} A single prompt to Claude (``the lecture PDF
+          also covers MRR, NDCG, and P-R curves---add them'') produced all
+          three new subsections with code, two-panel plots, and
+          interpretation, demonstrating the agent's ability to handle
+          multi-part requests atomically.
+\end{enumerate}
+
+\subsection{Reflections on AI-Assisted Development}
+
+Working with two AI agents simultaneously was productive but required the
+human developer to act as a \textbf{project manager}: deciding what to build
+next, choosing which agent to consult, and critically evaluating outputs.  The
+agents did not replace domain knowledge---they \emph{amplified} it.  A
+developer still needed to:
+\begin{itemize}[nosep]
+    \item Recognize that the evaluation was incomplete (requiring lecture
+          material knowledge).
+    \item Diagnose the t-SNE modality-gap failure (requiring understanding of
+          CLIP's embedding geometry).
+    \item Judge whether an interpretation was substantive or superficial.
+\end{itemize}
+
+The biggest productivity gain came from \emph{iteration speed}: what would
+normally take hours of manual coding, plotting, and formatting was compressed
+into rapid prompt-response cycles.  The biggest risk was \emph{over-trust}:
+accepting a plausible-sounding interpretation without checking the underlying
+numbers.  The dual-agent setup partially mitigated this risk by providing a
+built-in second reviewer.
+
+Overall, the experience confirmed that AI coding agents are powerful
+\emph{collaborators} for data-science workflows, but their output quality
+scales with the specificity and domain awareness of the human's prompts.
+
+% ── References ────────────────────────────────────────────────────────────
+\begin{thebibliography}{9}
+
+\bibitem{radford2021clip}
+A.~Radford, J.~W.~Kim, C.~Hallacy, A.~Ramesh, G.~Goel, S.~Agarwal,
+G.~Sastry, A.~Askell, P.~Mishkin, J.~Clark, G.~Krueger, and I.~Sutskever,
+``Learning transferable visual models from natural language supervision,''
+in \emph{ICML}, 2021.
+
+\bibitem{liang2022modality}
+V.~V.~Liang, Y.~Zhang, Y.~Kwon, S.~Yeber, and Z.~Kira,
+``Mind the gap: Understanding the modality gap in multi-modal contrastive
+representation learning,''
+in \emph{NeurIPS}, 2022.
+
+\bibitem{krizhevsky2009cifar}
+A.~Krizhevsky,
+``Learning multiple layers of features from tiny images,''
+Tech.\ report, University of Toronto, 2009.
+
+\end{thebibliography}
+
+\end{document}
